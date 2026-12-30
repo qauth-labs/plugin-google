@@ -8,6 +8,30 @@ release (RELEASING.md).
 
 ## [Unreleased]
 
+For QAuth 0.4. A realm keeps its configuration, and nothing changes at Google;
+the README's "Move from 0.1.0" has the steps.
+
+### Added
+
+- `qauth-plugin.json`, the manifest QAuth 0.4 reads before any of the plugin's
+  code. The build writes it from the compiled package, and CI checks that the
+  tarball holds it.
+
+### Changed
+
+- **Breaking**: the package needs QAuth 0.4. It is written against the
+  AuthMethod contract `qauth-auth-method/1-rc.1` and depends on
+  `@qauth-labs/plugin-sdk` `0.4.0`; QAuth 0.2 and 0.3 do not load it.
+- Where an application asks for a new sign-in (`prompt=login`, `max_age`), the
+  request to Google carries `max_age=0` and asks for `auth_time`, without
+  `prompt=login`, which Google's documentation does not list. Google sends
+  `auth_time` only once **Session age claims** is on for the app; without it
+  such a sign-in is refused.
+- The end-to-end suite runs QAuth's released `0.4.0` images and signs in
+  through the Interaction API. It also checks a sign-in that must be a new
+  one.
+- TypeScript 7, and current Vitest, Oxlint and Oxfmt.
+
 ## [0.1.0] - 2026-11-12
 
 The first release, on npm's `latest` dist-tag. Experimental: QAuth loads it

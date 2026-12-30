@@ -41,6 +41,10 @@ x-server: &server
     REDIS_DB: '0'
     JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?run e2e/run.sh}
     JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?run e2e/run.sh}
+    # The suite signs its admin access token with the key above (harness.ts),
+    # so the realm keeps that one key: hybrid signing, on by default, takes
+    # only keys the server makes itself.
+    HYBRID_SIGNING_ENABLED: 'false'
     JWT_ISSUER: http://localhost:3000
     KEK: ${KEK:?run e2e/run.sh}
     SESSION_COOKIE_SECRET: ${SESSION_COOKIE_SECRET:?run e2e/run.sh}
@@ -71,6 +75,9 @@ x-server: &server
     ADMIN_API_PORT: '3002'
     ADMIN_API_BASE_URL: https://admin.qauth.test
     DPOP_ENABLED: 'true'
+    # Two servers with different settings share this database (the second is
+    # below). QAuth lets a node start beside one that differs only with this.
+    CONFIG_DIGEST_ROLLOUT: 'true'
   volumes:
     - ./egress-allowlist.json:/etc/qauth/egress-allowlist.json:ro
     - ./.work/certs/ca.crt:/etc/qauth/e2e-ca.crt:ro
@@ -97,7 +104,7 @@ services:
       retries: 30
 
   migrate:
-    image: ghcr.io/qauth-labs/qauth/migration-runner:0.2.3@sha256:0cb5fdaf25ddf8b5cf8813fda9bdfa29c4c0fea2cb6809082b3583f33ffdc585
+    image: ghcr.io/qauth-labs/qauth/migration-runner:0.4.0@sha256:b567d2b5f29855015ca0d64d0cb85abebc023cb9bf6a5285f0744532daff694d
     environment:
       DATABASE_URL: postgres://qauth:qauth@postgres:5432/qauth
     depends_on:
@@ -105,7 +112,7 @@ services:
         condition: service_healthy
 
   mock-google:
-    image: node:26-alpine@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94
+    image: node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
     command: ['node', '/mock/server.mjs']
     environment:
       MOCK_GOOGLE_CLIENT_ID: ${MOCK_GOOGLE_CLIENT_ID:?run e2e/run.sh}

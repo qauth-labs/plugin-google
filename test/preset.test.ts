@@ -14,6 +14,7 @@ import {
   AUTH_METHOD_CONTRACT,
   AUTH_METHOD_PLUGIN_EXPORT,
   AuthMethodContractError,
+  authMethodPluginManifest,
   defineUpstreamOidcPreset,
   isUpstreamOidcPreset,
   UPSTREAM_OIDC_PRESET_EXPORT,
@@ -96,6 +97,25 @@ describe('the package', () => {
   });
 });
 
+describe('a sign-in that must be a new one', () => {
+  it('asks Google for no prompt=login, which its documentation does not list', () => {
+    expect(upstreamOidcPreset.loginPrompt).toBe(false);
+  });
+});
+
+describe('the manifest', () => {
+  it('describes the preset, with the client secret as its one secret member', () => {
+    expect(authMethodPluginManifest(plugin)).toMatchObject({
+      contract: 'qauth-auth-method/1-rc.1',
+      kind: 'upstream-oidc-preset',
+      id: 'google',
+      type: 'google',
+      displayName: 'Google',
+      secretPaths: ['clientSecret'],
+    });
+  });
+});
+
 describe("the SDK's preset kit", () => {
   it('passes, for every config an admin may write', () => {
     const report = checkUpstreamOidcPreset(upstreamOidcPreset, {
@@ -110,8 +130,11 @@ describe("the SDK's preset kit", () => {
     expect(report.checks).toEqual([
       'static',
       'config-schema',
+      'manifest',
       'upstream-config',
       'secret',
+      'client-assertions',
+      'secret-destination',
       'response-members',
       'identity-claims',
     ]);

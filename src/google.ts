@@ -163,6 +163,11 @@ export const upstreamOidcPreset = defineUpstreamOidcPreset<GoogleConfig>({
   origins: GOOGLE_ORIGINS,
   configSchema: googleConfigSchema,
   upstreamConfig: googleUpstreamConfig,
+  // Google's documentation lists `none`, `consent` and `select_account` as the
+  // values of `prompt`, and no `login`. Where a sign-in must be a new one, the
+  // server's client then sends `max_age=0` and asks for `auth_time` alone, and
+  // the ID token's `auth_time` decides.
+  loginPrompt: false,
   attributes: GOOGLE_ATTRIBUTES,
 });
 
