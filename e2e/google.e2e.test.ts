@@ -3,8 +3,9 @@
  * the plugin installed on top (e2e/Dockerfile), against a mock Google at
  * Google's own host names. The server builds the sign-in method from the
  * preset on its own OpenID Connect client. The suite configures the plugin
- * through the admin API, as an operator does, and signs in through the
- * server's own pages, as a browser does.
+ * through the admin API, as an operator does, and signs in as a browser and
+ * the ceremony app's page do: through the server's redirects and its
+ * Interaction API.
  *
  * These are qauth-labs/qauth#1069's full-flow cases, which ran the server's
  * client in-process there, and the acceptance criteria of
@@ -19,13 +20,14 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { GOOGLE_ORIGINS } from '../src/index.js';
 import {
   Admin,
+  answerStep,
   browse,
   changeDiscovery,
   compose,
   CookieJar,
   databaseDump,
   declineNext,
-  formsOf,
+  interactionIdOf,
   issuedTokens,
   linkWithClass,
   literal,
@@ -35,10 +37,13 @@ import {
   mockCalls,
   mockClient,
   type MockPerson,
+  readStep,
   restart,
   SERVER,
   setPerson,
   sql,
+  STEPS,
+  type StepView,
   tokenRequests,
 } from './harness.js';
 
@@ -83,12 +88,14 @@ async function configure(): Promise<void> {
     secrets: { clientSecret: { sealed: sealed.body['sealed'] } },
   };
   const configured = await admin.call('POST', '/plugins/google/config', body, {
+    'if-match': current.etag,
     'qauth-approval': await admin.approved('plugins.update', body),
   });
   expect(configured.status, JSON.stringify(configured.body)).toBe(200);
   if (configured.body['enabled'] !== true) {
     const enableBody = { version: configured.body['version'] };
     const enabled = await admin.call('POST', '/plugins/google/enable', enableBody, {
+      'if-match': configured.etag,
       'qauth-approval': await admin.approved('plugins.enable', enableBody),
     });
     expect(enabled.status, JSON.stringify(enabled.body)).toBe(200);
@@ -97,7 +104,7 @@ async function configure(): Promise<void> {
 }
 
 /** An application's authorization request that sends the browser to Google. */
-function authorizeUrl(verifier: string): URL {
+function authorizeUrl(verifier: string, extra: Readonly<Record<string, string>> = {}): URL {
   const authorize = new URL('/oauth/authorize', SERVER);
   authorize.search = new URLSearchParams({
     response_type: 'code',
@@ -108,6 +115,7 @@ function authorizeUrl(verifier: string): URL {
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256',
     qauth_upstream: 'google',
+    ...extra,
   }).toString();
   return authorize;
 }
@@ -123,14 +131,16 @@ interface StartedSignIn {
   readonly providerUrl: URL;
 }
 
-/** An application asks the server to sign someone in through Google. */
-async function startSignIn(): Promise<StartedSignIn> {
-  const jar = new CookieJar();
+/** An application asks the server to sign someone in through Google, in a new browser unless given one. */
+async function startSignIn(
+  extra: Readonly<Record<string, string>> = {},
+  jar = new CookieJar()
+): Promise<StartedSignIn> {
   const verifier = randomBytes(32).toString('base64url');
-  const toStart = await browse(jar, authorizeUrl(verifier));
+  const toStart = await browse(jar, authorizeUrl(verifier, extra));
   expect(isRedirect(toStart)).toBe(true);
   const startUrl = toStart.headers.get('location') ?? '';
-  expect(startUrl).toMatch(/^\/ui\/upstream\/google\/start\?/);
+  expect(startUrl).toMatch(/^\/interaction\/v1-rc\.0\/upstream\/google\/start\?/);
   const start = await browse(jar, startUrl);
   const waitingPage = await start.text();
   expect(start.status, waitingPage).toBe(200);
@@ -152,48 +162,107 @@ async function atGoogle(providerUrl: URL): Promise<URL> {
   return back;
 }
 
-/**
- * Follow the server from the callback to the application, granting consent
- * on the way when the page asks; the code the application receives.
- */
-async function toApplication(jar: CookieJar, afterCallback: Response): Promise<string> {
-  let response = afterCallback;
-  for (let step = 0; step < 10; step += 1) {
-    const location = response.headers.get('location');
-    if (isRedirect(response) && location !== null) {
-      const next = new URL(location, SERVER);
-      if (next.href.startsWith(REDIRECT_URI)) {
-        const code = next.searchParams.get('code');
-        expect(next.searchParams.get('error')).toBeNull();
-        expect(code).not.toBeNull();
-        return code ?? '';
-      }
-      response = await browse(jar, next);
+/** The interaction whose page the browser was sent to. */
+function pageOf(response: Response): string {
+  expect(isRedirect(response)).toBe(true);
+  const id = interactionIdOf(new URL(response.headers.get('location') ?? '', SERVER));
+  expect(id, String(response.headers.get('location'))).toBeDefined();
+  return id ?? '';
+}
+
+/** What the person answers a step with, on the way to the application. */
+function answerTo(view: StepView): Record<string, unknown> {
+  switch (view.step) {
+    case STEPS.upstreamLink:
+      // No account holds this Google account: start a new one.
+      expect(view.params[STEPS.upstreamLink]).toMatchObject({
+        provider: { provider: 'google', name: 'Google' },
+        create: true,
+      });
+      return { decision: 'create' };
+    case STEPS.profile:
+      return {};
+    case STEPS.consent:
+      return { decision: 'allow', remember: true };
+    default:
+      throw new Error(`unexpected step ${view.step}, error ${JSON.stringify(view.error)}`);
+  }
+}
+
+/** A sign-in that reached the application. */
+interface SignedIn {
+  readonly code: string;
+  /** The application's PKCE verifier. */
+  readonly verifier: string;
+  /** The steps the person was asked on the way, in order. */
+  readonly steps: readonly string[];
+}
+
+/** Follow the server from the callback to the application, answering each step it asks. */
+async function toApplication(
+  jar: CookieJar,
+  afterCallback: Response
+): Promise<Omit<SignedIn, 'verifier'>> {
+  expect(isRedirect(afterCallback), await afterCallback.clone().text()).toBe(true);
+  const steps: string[] = [];
+  let next = new URL(afterCallback.headers.get('location') ?? '', SERVER);
+  for (let hop = 0; hop < 10; hop += 1) {
+    if (next.href.startsWith(REDIRECT_URI)) {
+      expect(next.searchParams.get('error')).toBeNull();
+      const code = next.searchParams.get('code');
+      expect(code).not.toBeNull();
+      return { code: code ?? '', steps };
+    }
+    const id = interactionIdOf(next);
+    if (id === undefined) {
+      const response = await browse(jar, next);
+      expect(isRedirect(response), await response.clone().text()).toBe(true);
+      next = new URL(response.headers.get('location') ?? '', SERVER);
       continue;
     }
-    expect(response.status, `step ${String(step)}`).toBe(200);
-    const consent = formsOf(await response.text()).find(
-      (form) =>
-        form.action.endsWith('/ui/consent') ||
-        form.buttons.some((button) => button.name === 'decision' && button.value === 'allow')
-    );
-    expect(consent, 'a consent form').toBeDefined();
-    if (consent === undefined) break;
-    const form = new URLSearchParams(consent.fields);
-    form.set('decision', 'allow');
-    response = await browse(jar, consent.action, { method: 'POST', form });
+    let view = await readStep(id);
+    for (;;) {
+      // A step asked twice is an answer the server refused.
+      expect(steps, JSON.stringify(view)).not.toContain(view.step);
+      steps.push(view.step);
+      const answered = await answerStep(jar, id, view, answerTo(view));
+      if (answered.result === 'redirect') {
+        next = new URL(answered.location, SERVER);
+        break;
+      }
+      view = answered.interaction;
+    }
   }
   throw new Error('the server did not send the browser back to the application');
 }
 
-/** A whole sign-in of `person`; the code the application receives, and its verifier. */
-async function signIn(person: MockPerson): Promise<{ code: string; verifier: string }> {
+/** A whole sign-in of `person`, in a new browser. */
+async function signIn(
+  person: MockPerson,
+  extra: Readonly<Record<string, string>> = {}
+): Promise<SignedIn> {
   await setPerson(person);
-  const { jar, verifier, providerUrl } = await startSignIn();
-  const back = await atGoogle(providerUrl);
-  const callback = await browse(jar, back);
-  expect(isRedirect(callback), await callback.clone().text()).toBe(true);
-  return { code: await toApplication(jar, callback), verifier };
+  const { jar, verifier, providerUrl } = await startSignIn(extra);
+  const callback = await browse(jar, await atGoogle(providerUrl));
+  return { ...(await toApplication(jar, callback)), verifier };
+}
+
+/** The tokens the application redeems a code for. */
+async function redeem({ code, verifier }: SignedIn): Promise<Record<string, unknown>> {
+  const response = await fetch(`${SERVER}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: REDIRECT_URI,
+      client_id: clientId,
+      code_verifier: verifier,
+    }).toString(),
+  });
+  const tokens = (await response.json()) as Record<string, unknown>;
+  expect(response.status, JSON.stringify(tokens)).toBe(200);
+  return tokens;
 }
 
 /** The accounts the Google credential of `sub` belongs to. */
@@ -261,7 +330,6 @@ beforeAll(async () => {
   const [master] = sql(`SELECT id FROM realms WHERE name = 'master'`);
   if (master === undefined) throw new Error('no master realm');
   realmId = master;
-  admin = await Admin.create(realmId);
   const registered = await fetch(`${SERVER}/oauth/register`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -276,6 +344,7 @@ beforeAll(async () => {
   });
   expect(registered.status, await registered.clone().text()).toBe(201);
   clientId = ((await registered.json()) as { client_id: string }).client_id;
+  admin = await Admin.create(realmId, clientId);
 });
 
 describe('the deployment', () => {
@@ -312,7 +381,7 @@ describe('the boot', () => {
       type: 'google',
       kind: 'upstream-oidc-preset',
       firstParty: false,
-      contract: 'qauth-auth-method/1-rc.0',
+      contract: 'qauth-auth-method/1-rc.1',
     });
   });
 
@@ -337,7 +406,7 @@ describe('the boot', () => {
       type: 'google',
       package: PACKAGE,
       firstParty: false,
-      contract: 'qauth-auth-method/1-rc.0',
+      contract: 'qauth-auth-method/1-rc.1',
       displayName: 'Google',
       enabled: false,
       config: {},
@@ -362,7 +431,7 @@ describe('the configuration', () => {
 
 describe('sign-in', () => {
   let account: string;
-  let first: { code: string; verifier: string };
+  let first: SignedIn;
 
   it('sends the browser to Google for openid email profile, with PKCE, a nonce and its own callback', async () => {
     const { providerUrl, waitingPage } = await startSignIn();
@@ -385,6 +454,8 @@ describe('sign-in', () => {
     const before = userCount();
     const callsBefore = (await mockCalls()).length;
     first = await signIn(ADA);
+    // The person was asked whether to start a new account.
+    expect(first.steps[0]).toBe(STEPS.upstreamLink);
 
     const accounts = accountsOf(ADA.sub);
     expect(accounts).toHaveLength(1);
@@ -452,19 +523,7 @@ describe('sign-in', () => {
       )
     ).toEqual(['upstream-oidc-preset']);
 
-    const response = await fetch(`${SERVER}/oauth/token`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        code: first.code,
-        redirect_uri: REDIRECT_URI,
-        client_id: clientId,
-        code_verifier: first.verifier,
-      }).toString(),
-    });
-    const tokens = (await response.json()) as Record<string, unknown>;
-    expect(response.status, JSON.stringify(tokens)).toBe(200);
+    const tokens = await redeem(first);
     expect(typeof tokens['id_token']).toBe('string');
     expect(claimsOf(String(tokens['id_token']))).toMatchObject({
       email: 'ada@example.com',
@@ -474,9 +533,13 @@ describe('sign-in', () => {
 
   it('a returning sign-in of the same Google account signs in the same account, whatever its email', async () => {
     const before = userCount();
-    await signIn({ ...ADA, claims: { ...ADA.claims, email: 'ada.lovelace@example.com' } });
+    const returning = await signIn({
+      ...ADA,
+      claims: { ...ADA.claims, email: 'ada.lovelace@example.com' },
+    });
     expect(accountsOf(ADA.sub)).toEqual([account]);
     expect(userCount()).toBe(before);
+    expect(returning.steps).not.toContain(STEPS.upstreamLink);
   });
 
   it.each([
@@ -503,7 +566,7 @@ describe('sign-in', () => {
     }
   );
 
-  it('a person who declines at Google is not signed in, and the page names Google', async () => {
+  it('a person who declines at Google is not signed in, and is told so', async () => {
     const before = userCount();
     const declinedBefore = failedSignIns('declined');
     const tokensBefore = (await issuedTokens()).length;
@@ -513,14 +576,51 @@ describe('sign-in', () => {
     const back = await atGoogle(providerUrl);
     expect(back.searchParams.get('error')).toBe('access_denied');
 
-    const page = await browse(jar, back);
-    const text = await page.text();
-    expect(isRedirect(page), text).toBe(false);
-    expect(text).toContain('Sign-in was not completed');
-    expect(text).toContain('Google did not sign you in');
+    // Back on the sign-in's page, which says that the person declined at Google.
+    const view = await readStep(pageOf(await browse(jar, back)));
+    expect(view).toMatchObject({ step: STEPS.upstream, error: 'provider_declined' });
     expect(failedSignIns('declined')).toBe(declinedBefore + 1);
     expect(userCount()).toBe(before);
     expect(await issuedTokens()).toHaveLength(tokensBefore);
+  });
+});
+
+describe('a sign-in the application asks to be a new one', () => {
+  const now = () => Math.floor(Date.now() / 1000);
+
+  it.each([{ prompt: 'login' }, { max_age: '0' }])(
+    'asks Google for auth_time with max_age=0 and no prompt, for %o',
+    async (asked) => {
+      const { providerUrl } = await startSignIn(asked);
+      expect(providerUrl.searchParams.get('max_age')).toBe('0');
+      expect(providerUrl.searchParams.has('prompt')).toBe(false);
+      expect(JSON.parse(providerUrl.searchParams.get('claims') ?? '{}')).toEqual({
+        id_token: { auth_time: { essential: true } },
+      });
+    }
+  );
+
+  it("takes a sign-in Google's auth_time says was just made, and tells the application when it was", async () => {
+    const authTime = now();
+    const signedIn = await signIn(
+      { ...ADA, claims: { ...ADA.claims, auth_time: authTime } },
+      { prompt: 'login' }
+    );
+    const tokens = await redeem(signedIn);
+    // QAuth's own sign-in time: after the person signed in at Google.
+    const told = claimsOf(String(tokens['id_token']))['auth_time'];
+    expect(told).toBeGreaterThanOrEqual(authTime);
+    expect(told).toBeLessThanOrEqual(now());
+  });
+
+  it.each([
+    ['names no auth_time, as Google does unless Session age claims is on', () => ({})],
+    ['names an old auth_time', () => ({ auth_time: now() - 86_400 })],
+  ])('signs nobody in when the ID token %s', async (_case, claims) => {
+    await setPerson({ ...ADA, claims: { ...ADA.claims, ...claims() } });
+    const { jar, providerUrl } = await startSignIn({ prompt: 'login' });
+    const view = await readStep(pageOf(await browse(jar, await atGoogle(providerUrl))));
+    expect(view).toMatchObject({ step: STEPS.upstream, error: 'provider_error' });
   });
 });
 
