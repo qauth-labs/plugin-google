@@ -320,8 +320,7 @@ ceremony app's page does; no ceremony app runs. It checks that:
 - a person who declines at Google is not signed in;
 - a sign-in that must be a new one goes to Google with `max_age=0`, a request
   for `auth_time` and no `prompt`, and when `auth_time` is absent or old, it
-  does not sign in an account that has no passkey and no authenticator app,
-  and creates none;
+  does not sign in an account that has no passkey and no authenticator app;
 - no access token or client secret reaches the database, the events or the
   logs;
 - a discovery document that names an endpoint off Google's origins is refused
