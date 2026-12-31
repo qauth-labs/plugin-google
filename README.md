@@ -105,14 +105,27 @@ does not treat it as verified.
 `prompt=login` or `max_age`. Google's documentation lists `none`, `consent` and
 `select_account` as the values of `prompt`, and no `login`, so QAuth sends
 Google `max_age=0` and asks for the `auth_time` claim, and the ID token's
-`auth_time` decides: without it, or with an old one, nobody is signed in.
+`auth_time` decides. Without it, or with an old one, the provider's word alone
+does not complete the request:
+
+- a person whose account has a passkey or an authenticator app is asked for it,
+  and the sign-in goes on once they prove it;
+- a person whose account has neither is not signed in, also when it has a
+  password;
+- a person who has no account is offered no new one, only to join one they sign
+  in to another way.
+
+The same holds for the other requests that need a new sign-in: one that starts
+a set-up with `qauth_action`, one for a scope QAuth's step-up guards, and the
+sign-in to an account that another sign-in is being linked to.
+
 Google sends `auth_time` only for an app that is published and verified and has
 **Session age claims** turned on, in Google Auth Platform under Settings,
 Advanced Settings
 ([Google's Security Bundle](https://developers.google.com/identity/siwg/security-bundle#setup)).
-Until it is on, such a request cannot be completed with Google. Google's
+Until it is on, every such request ends in one of the three ways above. The
 documentation does not list `max_age` either, so a person whose Google session
-is old may come back with an old `auth_time` and be refused; this has not been
+is old may come back with an old one, which counts as none; this has not been
 tried against Google itself. Other sign-ins need none of this.
 
 **No logo.** The sign-in pages show the provider's name, `Google`. A plugin
@@ -306,8 +319,9 @@ ceremony app's page does; no ceremony app runs. It checks that:
   `"true"`, or absent;
 - a person who declines at Google is not signed in;
 - a sign-in that must be a new one goes to Google with `max_age=0`, a request
-  for `auth_time` and no `prompt`, and signs nobody in when `auth_time` is
-  absent or old;
+  for `auth_time` and no `prompt`, and when `auth_time` is absent or old, it
+  does not sign in an account that has no passkey and no authenticator app,
+  and creates none;
 - no access token or client secret reaches the database, the events or the
   logs;
 - a discovery document that names an endpoint off Google's origins is refused
